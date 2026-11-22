@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 import uuid
+from collections import deque
 from pathlib import Path
 from queue import Queue
 from typing import Optional
@@ -14,6 +16,10 @@ from api.schemas import DualCodingResult, DualCodingUnit, DualJobStatus
 from core import history as history_store
 
 logger = logging.getLogger(__name__)
+
+
+class JobProcessingError(RuntimeError):
+    pass
 
 
 class DualJobManager:
@@ -29,43 +35,136 @@ class DualJobManager:
         self._units_total: dict[str, int] = {}
         self._queues: dict[str, list[Queue]] = {}
         self._lock = threading.Lock()
+        self._queue_ready = threading.Condition(self._lock)
+        self._pending: deque[str] = deque()
+        self._worker: threading.Thread | None = None
+        self._stopping = False
+        self._active_job_id: str | None = None
 
-    def create_job(self, video_path: str, video_name: str, user_id: str = "") -> str:
-        job_id = uuid.uuid4().hex[:12]
-        job_dir = self.jobs_dir / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
+    def start_worker(self) -> None:
+        with self._queue_ready:
+            self._stopping = False
+            if self._worker is not None:
+                return
 
-        with self._lock:
-            self._jobs[job_id] = DualJobStatus(
-                job_id=job_id, status="pending", progress=0.0, message="Queued"
-            )
-            self._video_paths[job_id] = video_path
-            self._video_names[job_id] = video_name
-            self._owners[job_id] = user_id
-            self._queues[job_id] = []
-            self._live[job_id] = DualCodingResult(
-                job_id=job_id,
-                video_name=video_name,
-                total_duration=0.0,
-                units=[],
-                complete=False,
-            )
+            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            self._pending.clear()
+            pending = []
+            for job_dir in self.jobs_dir.iterdir():
+                meta = history_store.read_job_meta(self.jobs_dir, job_dir.name)
+                if not meta or meta.get("job_type") != "dual":
+                    continue
+                if meta.get("status") == "pending":
+                    pending.append(meta)
+                elif meta.get("status") == "processing":
+                    history_store.update_job_meta_status(
+                        self.jobs_dir, job_dir.name, status="failed",
+                        message="服务重启，分析已中断，请重新提交视频。",
+                    )
 
-        history_store.write_job_meta(
-            self.jobs_dir,
-            job_id,
-            user_id=user_id,
-            video_name=video_name,
-            video_path=video_path,
-            status="pending",
-            message="Queued",
-            extra={"job_type": "dual"},
+            pending.sort(key=lambda meta: (meta.get("queued_at_ns", 0), meta.get("created_at", "")))
+            for meta in pending:
+                self._enqueue(meta)
+
+            self._worker = threading.Thread(target=self._run_worker, name="dual-analysis", daemon=True)
+            self._worker.start()
+
+    def stop_worker(self) -> None:
+        with self._queue_ready:
+            self._stopping = True
+            self._queue_ready.notify()
+
+    def _run_worker(self) -> None:
+        while True:
+            with self._queue_ready:
+                self._queue_ready.wait_for(lambda: self._stopping or self._pending)
+                if self._stopping:
+                    self._worker = None
+                    return
+                job_id = self._pending.popleft()
+                self._active_job_id = job_id
+                video_path = self._video_paths[job_id]
+                video_name = self._video_names[job_id]
+
+            try:
+                self.update_progress(job_id, 0.03, "准备双维自动编码...")
+                run_dual_processing_job(self, job_id, video_path, video_name, self.jobs_dir)
+            except Exception as exc:
+                logger.exception("Dual job %s failed in the worker", job_id)
+                self.set_failed(job_id, str(exc))
+            finally:
+                with self._lock:
+                    self._active_job_id = None
+
+    def _enqueue(self, meta: dict) -> DualJobStatus:
+        job_id = meta["job_id"]
+        status = DualJobStatus(
+            job_id=job_id, status="pending", message=meta["message"], video_name=meta["video_name"],
         )
-        return job_id
+        self._jobs[job_id] = status
+        self._video_paths[job_id] = meta["video_path"]
+        self._video_names[job_id] = meta["video_name"]
+        self._owners[job_id] = meta["user_id"]
+        self._pending.append(job_id)
+        return status
+
+    def create_job(self, video_path: str, video_name: str, user_id: str = "") -> DualJobStatus:
+        job_id = uuid.uuid4().hex[:12]
+        with self._queue_ready:
+            meta = history_store.write_job_meta(
+                self.jobs_dir,
+                job_id,
+                user_id=user_id,
+                video_name=video_name,
+                video_path=video_path,
+                status="pending",
+                message="排队中",
+                extra={"job_type": "dual", "queued_at_ns": time.time_ns()},
+            )
+            status = self._enqueue(meta).model_copy()
+            self._queue_ready.notify()
+        return status
+
+    def delete_job(self, job_id: str, user_id: str) -> dict:
+        with self._lock:
+            if self._active_job_id == job_id:
+                history_store.ensure_owner(self.jobs_dir, job_id, user_id)
+                raise JobProcessingError("视频正在分析，请等待分析结束后再删除。")
+            info = history_store.delete_job(self.jobs_dir, job_id, user_id)
+            if job_id in self._pending:
+                self._pending.remove(job_id)
+            for cache in (
+                self._jobs, self._results, self._live, self._video_paths, self._owners,
+                self._video_names, self._totals, self._units_total,
+            ):
+                cache.pop(job_id, None)
+            subscribers = self._queues.pop(job_id, [])
+
+        if subscribers:
+            deleted = DualJobStatus(
+                job_id=job_id, status="failed", event="failed", message="任务已删除。",
+            ).model_dump_json()
+            for subscriber in subscribers:
+                subscriber.put_nowait(deleted)
+        return info
 
     def get_status(self, job_id: str) -> Optional[DualJobStatus]:
         with self._lock:
-            return self._jobs.get(job_id)
+            status = self._jobs.get(job_id)
+        if status is not None:
+            return status
+
+        meta = history_store.read_job_meta(self.jobs_dir, job_id)
+        if meta is None:
+            return None
+        status_name = meta["status"]
+        return DualJobStatus(
+            job_id=job_id, status=status_name, message=meta.get("message", ""),
+            event=status_name if status_name in ("done", "failed") else "progress",
+            progress=1.0 if status_name == "done" else 0.0,
+            video_name=meta.get("video_name", ""), total_duration=meta.get("total_duration", 0.0),
+            complete=status_name == "done",
+        )
 
     def get_result(self, job_id: str) -> Optional[DualCodingResult]:
         with self._lock:
@@ -77,25 +176,10 @@ class DualJobManager:
                 return live.model_copy(deep=True)
 
         result = history_store.read_dual_job_result(self.jobs_dir, job_id)
-        if result is not None:
-            with self._lock:
-                self._results[job_id] = result
-            meta = history_store.read_job_meta(self.jobs_dir, job_id)
-            if meta:
-                with self._lock:
-                    if meta.get("video_path"):
-                        self._video_paths[job_id] = meta["video_path"]
-                    if meta.get("user_id"):
-                        self._owners[job_id] = meta["user_id"]
-                    if job_id not in self._jobs:
-                        self._jobs[job_id] = DualJobStatus(
-                            job_id=job_id,
-                            status="done",
-                            progress=1.0,
-                            message=meta.get("message", "Done"),
-                            complete=True,
-                            event="done",
-                        )
+        if result is not None and result.complete:
+            status = self.get_status(job_id)
+            if status is not None and status.status != "done":
+                result.complete = False
         return result
 
     def get_video_path(self, job_id: str) -> Optional[str]:
@@ -244,6 +328,14 @@ class DualJobManager:
     def set_done(self, job_id: str, result: DualCodingResult):
         result = result.model_copy(deep=True)
         result.complete = True
+        history_store.update_job_meta_status(
+            self.jobs_dir,
+            job_id,
+            status="done",
+            message="Done",
+            total_duration=result.total_duration,
+            segment_count=len(result.units),
+        )
         with self._lock:
             self._results[job_id] = result
             self._live[job_id] = result
@@ -261,14 +353,6 @@ class DualJobManager:
                 self._jobs[job_id].total_duration = result.total_duration
                 self._jobs[job_id].complete = True
                 payload = self._jobs[job_id].model_dump()
-        history_store.update_job_meta_status(
-            self.jobs_dir,
-            job_id,
-            status="done",
-            message="Done",
-            total_duration=result.total_duration,
-            segment_count=len(result.units),
-        )
         if payload is None:
             payload = DualJobStatus(
                 job_id=job_id,
@@ -293,9 +377,12 @@ class DualJobManager:
                 self._jobs[job_id].message = error
                 self._jobs[job_id].event = "failed"
                 payload = self._jobs[job_id].model_dump()
-        history_store.update_job_meta_status(
-            self.jobs_dir, job_id, status="failed", message=error
-        )
+        try:
+            history_store.update_job_meta_status(
+                self.jobs_dir, job_id, status="failed", message=error
+            )
+        except OSError:
+            logger.exception("Could not persist failure for dual job %s", job_id)
         if payload is None:
             payload = DualJobStatus(
                 job_id=job_id,
@@ -306,7 +393,7 @@ class DualJobManager:
             ).model_dump()
         self._broadcast(job_id, payload)
 
-    def get_sse_snapshot(self, job_id: str) -> Optional[dict]:
+    def get_sse_snapshot(self, job_id: str, subscriber: Queue) -> Optional[dict]:
         with self._lock:
             status = self._jobs.get(job_id)
             live = self._live.get(job_id)
@@ -333,14 +420,16 @@ class DualJobManager:
                 total_duration = live.total_duration
             else:
                 units = []
-                event = "snapshot"
                 status_name = status.status
+                event = status.event if status_name == "failed" else "snapshot"
                 progress = status.progress
                 message = status.message
                 complete = status.complete
                 video_name = status.video_name
                 total_duration = status.total_duration
             total = self._units_total.get(job_id, len(units))
+            if status_name not in ("done", "failed"):
+                self._queues.setdefault(job_id, []).append(subscriber)
             return DualJobStatus(
                 job_id=job_id,
                 status=status_name,
@@ -354,14 +443,6 @@ class DualJobManager:
                 total_duration=total_duration,
                 complete=complete,
             ).model_dump()
-
-    def subscribe_sse(self, job_id: str) -> Queue:
-        q = Queue()
-        with self._lock:
-            if job_id not in self._queues:
-                self._queues[job_id] = []
-            self._queues[job_id].append(q)
-        return q
 
     def _broadcast(self, job_id: str, payload: dict) -> None:
         data = json.dumps(payload, ensure_ascii=False)
@@ -465,7 +546,6 @@ def run_dual_processing_job(
     try:
         total_duration = get_video_duration(video_path) or 0.0
         job_manager.set_job_context(job_id, total_duration=total_duration)
-        job_manager.update_progress(job_id, 0.03, "准备双维自动编码...")
 
         drafts = run_dual_coding_pipeline(
             video_path,

@@ -20,7 +20,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.routes import router
-from api.dual_routes import router as dual_router
+from api.dual_routes import dual_job_manager, router as dual_router
 from core import aliyun_config as acfg
 from core.auth import get_auth_store
 
@@ -44,7 +44,11 @@ async def lifespan(app: FastAPI):
 
     logger.info("教师情感识别（双维编码）")
     logger.info("模型配置: %s", acfg.describe())
-    yield
+    dual_job_manager.start_worker()
+    try:
+        yield
+    finally:
+        dual_job_manager.stop_worker()
 
 
 app = FastAPI(title="Classroom Emotion · Dual Coding", lifespan=lifespan)
@@ -68,4 +72,4 @@ app.include_router(dual_router, prefix="/api")
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, workers=1)

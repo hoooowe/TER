@@ -69,7 +69,7 @@
         <section class="panel panel-right">
           <div v-if="!units.length && processing" class="right-placeholder processing">
             <div class="placeholder-icon">⏳</div>
-            <p class="placeholder-title">正在进行双维自动编码…</p>
+            <p class="placeholder-title">{{ jobStatus === 'pending' ? '等待开始分析…' : '正在进行双维自动编码…' }}</p>
             <p class="placeholder-hint">{{ progressMessage || '语音识别 → 逐段多模态编码 → 实时展示' }}</p>
             <div class="mini-progress">
               <div class="mini-progress-fill" :style="{ width: (progress * 100) + '%' }"></div>
@@ -347,8 +347,8 @@ function onUploadSuccess(status) {
     return
   }
   jobId.value = id
-  progress.value = status.progress || 0.02
-  progressMessage.value = status.message || 'Queued'
+  progress.value = status.progress ?? 0
+  progressMessage.value = status.message || '排队中'
   jobStatus.value = status.status || 'pending'
   watchJob(id)
 }
@@ -397,7 +397,7 @@ function openHistoryItem(item) {
   error.value = ''
   exportHint.value = ''
   processing.value = item.status === 'processing' || item.status === 'pending'
-  progress.value = processing.value ? (item.status === 'done' ? 1 : 0.3) : 1
+  progress.value = item.status === 'pending' ? 0 : processing.value ? 0.3 : 1
   progressMessage.value = item.message || ''
   jobStatus.value = item.status || ''
   units.value = []

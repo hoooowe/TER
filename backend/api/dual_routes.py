@@ -6,26 +6,25 @@ import asyncio
 import io
 import json
 import logging
-import threading
+import shutil
 from pathlib import Path
+from queue import Queue
+from tempfile import NamedTemporaryFile
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from api.schemas import (
-    AuthUserOut,
     DualCodingResult,
-    DualCodingUnit,
     DualExportRequest,
     DualJobStatus,
     HistoryItem,
-    LoginRequest,
 )
 from core.auth import AuthUser, require_user
 from core.coding_framework import codebook
 from core.dual_export import build_dual_excel_bytes
 from core import history as history_store
-from tasks.dual_manager import DualJobManager, run_dual_processing_job
+from tasks.dual_manager import DualJobManager, JobProcessingError
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +37,7 @@ JOBS_DIR = BASE_DIR / "storage" / "jobs"
 dual_job_manager = DualJobManager(JOBS_DIR)
 
 ALLOWED_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv"}
+UPLOAD_CHUNK_SIZE = 1024 * 1024
 
 
 def _check_job_access(job_id: str, user: AuthUser) -> None:
@@ -61,8 +61,9 @@ async def dual_history(user: AuthUser = Depends(require_user)):
 
 
 @router.post("/dual/upload", response_model=DualJobStatus)
-async def dual_upload(file: UploadFile = File(...), user: AuthUser = Depends(require_user)):
-    ext = Path(file.filename).suffix.lower()
+def dual_upload(file: UploadFile = File(...), user: AuthUser = Depends(require_user)):
+    video_name = file.filename or ""
+    ext = Path(video_name).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             400,
@@ -70,45 +71,37 @@ async def dual_upload(file: UploadFile = File(...), user: AuthUser = Depends(req
         )
 
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    save_path = UPLOADS_DIR / f"dual_{user.user_id}_{file.filename}"
-    content = await file.read()
-    save_path.write_bytes(content)
-
-    job_id = dual_job_manager.create_job(str(save_path), file.filename, user_id=user.user_id)
-
-    thread = threading.Thread(
-        target=run_dual_processing_job,
-        args=(dual_job_manager, job_id, str(save_path), file.filename, JOBS_DIR),
-        daemon=True,
+    destination = NamedTemporaryFile(
+        mode="wb", dir=UPLOADS_DIR, prefix="dual_", suffix=ext, delete=False,
     )
-    thread.start()
-
-    return dual_job_manager.get_status(job_id)
+    try:
+        with destination:
+            shutil.copyfileobj(file.file, destination, length=UPLOAD_CHUNK_SIZE)
+        return dual_job_manager.create_job(destination.name, video_name, user_id=user.user_id)
+    except Exception:
+        try:
+            Path(destination.name).unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not remove incomplete video upload")
+        raise
 
 
 @router.get("/dual/jobs/{job_id}/progress")
 async def dual_progress(job_id: str, request: Request, user: AuthUser = Depends(require_user)):
     _check_job_access(job_id, user)
-    status = dual_job_manager.get_status(job_id)
-    snapshot = dual_job_manager.get_sse_snapshot(job_id)
-    if status is None and snapshot is None:
-        raise HTTPException(404, "Job not found")
-
-    if status is not None and status.status in ("done", "failed"):
-        payload = snapshot or status.model_dump()
-
-        async def single_event():
-            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-        return StreamingResponse(single_event(), media_type="text/event-stream")
-
-    q = dual_job_manager.subscribe_sse(job_id)
+    q = Queue()
+    snapshot = dual_job_manager.get_sse_snapshot(job_id, q)
+    if snapshot is None:
+        status = dual_job_manager.get_status(job_id)
+        if status is None:
+            raise HTTPException(404, "Job not found")
+        snapshot = status.model_dump()
 
     async def event_generator():
         try:
-            if snapshot is not None:
-                yield f"data: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
-                if snapshot.get("status") in ("done", "failed"):
-                    return
+            yield f"data: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+            if snapshot["status"] in ("done", "failed"):
+                return
             while True:
                 if await request.is_disconnected():
                     break
@@ -127,15 +120,17 @@ async def dual_progress(job_id: str, request: Request, user: AuthUser = Depends(
 
 
 @router.delete("/dual/jobs/{job_id}")
+@router.delete("/history/{job_id}")
 async def dual_delete(job_id: str, user: AuthUser = Depends(require_user)):
-    """删除双维识别历史（与 /history/{id} 共用存储）。"""
+    """删除历史记录或移除仍在排队的任务。"""
     try:
-        info = history_store.delete_job(JOBS_DIR, job_id, user.user_id)
+        return dual_job_manager.delete_job(job_id, user.user_id)
     except KeyError:
         raise HTTPException(404, "Job not found")
     except PermissionError:
         raise HTTPException(403, "无权删除该识别记录")
-    return info
+    except JobProcessingError as exc:
+        raise HTTPException(409, str(exc))
 
 
 @router.get("/dual/jobs/{job_id}/result", response_model=DualCodingResult)

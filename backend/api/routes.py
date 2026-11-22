@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 
 from api.schemas import AuthUserOut, HistoryItem, LoginRequest
 from core.auth import AuthUser, get_auth_store, require_user
@@ -54,14 +54,3 @@ async def auth_me(user: AuthUser = Depends(require_user)):
 async def get_history(user: AuthUser = Depends(require_user)):
     items = history_store.list_history(JOBS_DIR, user.user_id)
     return [i for i in items if i.job_type == "dual"]
-
-
-@router.delete("/history/{job_id}")
-async def history_delete(job_id: str, user: AuthUser = Depends(require_user)):
-    try:
-        info = history_store.delete_job(JOBS_DIR, job_id, user.user_id)
-    except KeyError:
-        raise HTTPException(404, "Job not found")
-    except PermissionError:
-        raise HTTPException(403, "无权删除该识别记录")
-    return info

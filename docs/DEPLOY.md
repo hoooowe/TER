@@ -87,6 +87,10 @@ npm run dev             # http://localhost:5173
 npm run build           # 产物 frontend/dist
 ```
 
+部署时使用一个 Uvicorn worker。后端按 1 MiB 分块将上传的视频写入磁盘。视频上传完成后进入队列，并按入队顺序分析，同一时间只运行一个视频分析任务。
+
+后端重启后会恢复仍在排队的任务，并将中断时正在分析的任务标记为失败，避免自动重复调用模型。
+
 ## 4. Nginx 示例
 
 ```nginx
@@ -94,26 +98,39 @@ server {
     listen 80;
     server_name your.domain;
 
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 600s;
+
     location / {
         root /srv/emotion/frontend/dist;
         try_files $uri $uri/ /index.html;
     }
 
+    location = /api/dual/upload {
+        client_max_body_size 300m;
+        proxy_pass http://127.0.0.1:8000;
+    }
+
+    location ~ ^/api/dual/jobs/[^/]+/progress$ {
+        proxy_buffering off;
+        proxy_pass http://127.0.0.1:8000;
+    }
+
     location /api/ {
         proxy_pass http://127.0.0.1:8000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_read_timeout 600s;
     }
 }
 ```
+
+上传接口的请求体上限为 300 MiB，可按实际视频大小调整，并为表单开销留出空间。进度接口关闭响应缓冲，SSE 事件可即时推送到浏览器。
 
 后端 systemd 示例：
 
 ```ini
 [Service]
 WorkingDirectory=/srv/emotion/backend
-ExecStart=/srv/emotion/backend/.venv/bin/python main.py
+ExecStart=/srv/emotion/backend/.venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
 Restart=always
 ```
 
@@ -131,13 +148,13 @@ Restart=always
 
 - **不再**依赖：torch、funasr、emotion2vec、mediapipe、人脸/实时识别
 - **依赖**：FastAPI、dashscope、openpyxl、pydantic + 系统 ffmpeg
-- 建议 `uvicorn` 单 worker 即可；并发靠 API 限流与任务队列串行
 
-## 7. 配置与协议离线测试
+## 7. 配置、协议与任务队列离线测试
 
 ```bash
 cd backend
+python -m pip install httpx
 python -m unittest discover -s tests -v
 ```
 
-测试使用独立环境和模拟 HTTP，验证配置优先级、旧配置兼容、图片请求和失败复核，不会调用或计费远程模型。
+测试验证配置优先级、旧配置兼容、图片请求、失败复核及任务队列行为。远程模型请求使用模拟 HTTP。
