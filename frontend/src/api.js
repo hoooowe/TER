@@ -3,8 +3,10 @@
  */
 import axios from 'axios'
 
+const apiBase = `${import.meta.env.BASE_URL}api`
+
 const api = axios.create({
-  baseURL: '/api',
+  baseURL: apiBase,
   timeout: 300000,
   withCredentials: true,
 })
@@ -64,7 +66,7 @@ export function getHistoryDualResult(jobId) {
 }
 
 export function connectDualSSE(jobId, onMessage, onError) {
-  const eventSource = new EventSource(`/api/dual/jobs/${jobId}/progress`, {
+  const eventSource = new EventSource(`${apiBase}/dual/jobs/${jobId}/progress`, {
     withCredentials: true,
   })
   eventSource.onmessage = (event) => {
@@ -86,7 +88,7 @@ export function connectDualSSE(jobId, onMessage, onError) {
 }
 
 export function getDualOriginalVideoUrl(jobId) {
-  return `/api/dual/jobs/${jobId}/original-video`
+  return `${apiBase}/dual/jobs/${jobId}/original-video`
 }
 
 export function exportDualExcelWithEdits(jobId, payload) {
@@ -96,5 +98,5 @@ export function exportDualExcelWithEdits(jobId, payload) {
 }
 
 export function getDualExportExcelUrl(jobId) {
-  return `/api/dual/jobs/${jobId}/export`
+  return `${apiBase}/dual/jobs/${jobId}/export`
 }

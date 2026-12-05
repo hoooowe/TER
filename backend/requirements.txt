@@ -5,10 +5,11 @@ fastapi>=0.110
 uvicorn>=0.27
 python-multipart>=0.0.9
 
-# qwen3-asr-flash（DashScope SDK）
+# 兼容旧版 qwen3-asr-flash 配置
 dashscope>=1.20.0
 
 openpyxl>=3.1
 pydantic>=2.6
+Pillow>=10.0
 
 # 系统需安装 ffmpeg（抽音频 / 抽帧）

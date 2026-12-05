@@ -23,26 +23,29 @@ brew install ffmpeg
 
 ## 2. 配置
 
-将 `backend/.env.example` 复制为 `backend/.env`（不要提交密钥），填入两个服务各自的密钥。示例使用通义语音识别和 Moonshot 中国区 Kimi-K2.6：
+将 `backend/.env.example` 复制为 `backend/.env`，填入千问平台的 API Key。示例中的通义语音识别和 DeepSeek-V4.1-Flash 共用该密钥。
 
 ```bash
 DASHSCOPE_API_KEY=sk-xxxx
-ALIYUN_ASR_MODEL=qwen3-asr-flash
+ALIYUN_ASR_MODEL=qwen-audio-3.1-asr-flash-filetrans
 ALIYUN_ASR_BASE_URL=https://maas.qianwenaiapi.com/api/v1
-VL_PROVIDER=moonshot
-VL_API_KEY=your-moonshot-key
-VL_MODEL=kimi-k2.6
-VL_BASE_URL=https://api.moonshot.cn/v1
+VL_PROVIDER=aliyun
+VL_API_KEY=
+VL_MODEL=deepseek-v4.1-flash
+VL_BASE_URL=https://maas.qianwenaiapi.com/compatible-mode/v1
 VL_THINKING=disabled
 VL_TEMPERATURE=
-VL_MAX_TOKENS=40960
+VL_MAX_TOKENS=4096
 VL_TIMEOUT_SEC=120
 VL_MODALITIES=
 DUAL_FRAMES_MODE=adaptive
+DUAL_BOUNDARY_REFINEMENT=true
 DUAL_FRAMES_PER_UNIT=8
 ```
 
 配置在后端启动时加载，**修改后需重启后端**。同名键优先级：进程环境变量 > `backend/.env` > 仓库根目录 `.env`；支持 BOM、单/双引号、`export KEY=value` 和空白后的行尾注释。
+
+ASR 将提取的单声道音频上传至千问的私有临时存储，提交异步转写任务，并用模型返回的句段时间戳对齐视频。部署需要千问按量 API Key，并允许后端访问 API 端点及服务返回的 HTTPS 上传和下载地址。上传上限取决于千问返回的凭证。临时存储用于当前单任务队列，高并发部署应使用私有 OSS。任务轮询超时可用 `ALIYUN_ASR_TASK_TIMEOUT_SEC` 调整，默认 1200 秒。
 
 | 变量 | 用途 |
 |---|---|
@@ -50,13 +53,18 @@ DUAL_FRAMES_PER_UNIT=8
 | `VL_MODEL` | 服务商的模型 ID；优先于旧 `ALIYUN_VL_MODEL` |
 | `VL_BASE_URL` | 包含版本路径的 API 基址（例如 `/v1`），也接受完整 `/chat/completions` URL；优先于旧 `ALIYUN_VL_BASE_URL` |
 | `VL_API_KEY` | 多模态服务的密钥，与 ASR 独立；仅 `aliyun` 模式允许回落到 `DASHSCOPE_API_KEY` |
-| `VL_THINKING` | `enabled` / `disabled`；留空不发送 `thinking`，交由服务商决定 |
+| `VL_THINKING` | `enabled` / `disabled`。千问平台的 DeepSeek-V4.1-Flash 使用 `enable_thinking`，其他服务沿用 `thinking`。留空由服务商决定 |
 | `VL_TEMPERATURE` | 数值或留空；留空不发送该参数，使用服务商默认值 |
 | `VL_MAX_TOKENS` | 输出 token 上限；阿里云默认 800，其它提供商默认 4096 |
 | `VL_TIMEOUT_SEC` | 单次 HTTP 调用超时（秒），默认沿用 `ALIYUN_TIMEOUT_SEC` 或 120 |
 | `VL_MODALITIES` | 逗号分隔的 `modalities` 值；留空不发送。阿里云未配置时默认 `text` |
 
 旧阿里云部署无需修改原变量即可运行。切回通义时可配置 `VL_PROVIDER=aliyun`、通义的 `VL_MODEL` / `VL_BASE_URL`，并清空或更新 `VL_API_KEY`、`VL_THINKING`；若需要原请求中的 `modalities`，设置 `VL_MODALITIES=text`。
+
+### DeepSeek-V4.1-Flash
+
+- 千问平台的 `deepseek-v4.1-flash` 通过 `image_url` 接收 JPEG 视频抽帧，并结合语音转写和编码提示词返回文本。 [千问模型说明](https://www.qianwenai.com/models/deepseek-v4.1-flash)
+- `VL_THINKING=disabled` 将 `enable_thinking` 设为 `false`，用于逐段编码。`VL_TEMPERATURE` 留空时使用模型默认值，`VL_MODALITIES` 留空时省略该字段。 [千问 Chat Completions 接口](https://platform.qianwenai.com/docs/api-reference/chat/openai-chat)
 
 ### Kimi-K2.6 兼容性
 
@@ -81,7 +89,7 @@ python main.py          # http://0.0.0.0:8000
 # 前端（开发）
 cd frontend
 npm install
-npm run dev             # http://localhost:5173
+npm run dev             # http://localhost:5173/emotion/
 
 # 前端（生产构建后交给 Nginx）
 npm run build           # 产物 frontend/dist
@@ -97,31 +105,54 @@ npm run build           # 产物 frontend/dist
 server {
     listen 80;
     server_name your.domain;
+    absolute_redirect off;
 
+    proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_read_timeout 600s;
+    proxy_redirect ~^https?://[^/]+(/api/.*)$ /emotion$1;
+
+    location = / {
+        return 302 /emotion/;
+    }
+
+    location = /emotion {
+        return 308 /emotion/;
+    }
+
+    location = /emotion/api {
+        return 404;
+    }
+
+    location = /emotion/api/dual/upload {
+        client_max_body_size 300m;
+        proxy_pass http://127.0.0.1:8000/api/dual/upload;
+    }
+
+    location ~ ^/emotion/api/dual/jobs/[^/]+/progress$ {
+        proxy_buffering off;
+        rewrite ^/emotion(/api/.*)$ $1 break;
+        proxy_pass http://127.0.0.1:8000;
+    }
+
+    location /emotion/api/ {
+        proxy_pass http://127.0.0.1:8000/api/;
+    }
+
+    location /emotion/ {
+        alias /srv/emotion/frontend/dist/;
+        index index.html;
+    }
 
     location / {
-        root /srv/emotion/frontend/dist;
-        try_files $uri $uri/ /index.html;
-    }
-
-    location = /api/dual/upload {
-        client_max_body_size 300m;
-        proxy_pass http://127.0.0.1:8000;
-    }
-
-    location ~ ^/api/dual/jobs/[^/]+/progress$ {
-        proxy_buffering off;
-        proxy_pass http://127.0.0.1:8000;
-    }
-
-    location /api/ {
-        proxy_pass http://127.0.0.1:8000;
+        return 404;
     }
 }
 ```
+
+对外访问入口为 `/emotion/`，静态资源和接口均使用此路径前缀。Nginx 将 `/emotion/api/` 转发至后端的 `/api/`，更新这段配置只需要重新构建前端并平滑重载 Nginx。
 
 上传接口的请求体上限为 300 MiB，可按实际视频大小调整，并为表单开销留出空间。进度接口关闭响应缓冲，SSE 事件可即时推送到浏览器。
 

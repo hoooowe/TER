@@ -162,11 +162,31 @@ def _finalize_event(cur: dict) -> dict:
     return {
         "start": cur["start"],
         "end": cur["end"],
-        "text": "".join(cur["texts"]) if len(cur["texts"]) > 1 and all(
-            t.endswith(("。", "！", "？", "，", "、")) for t in cur["texts"][:-1]
-        ) else " ".join(t for t in cur["texts"] if t),
+        "text": _join_utterances(cur["texts"]),
         "sent_indices": list(cur["sent_indices"]),
     }
+
+
+def _join_utterances(texts: List[str]) -> str:
+    separator = "" if all(t.endswith(("。", "！", "？", "，", "、")) for t in texts[:-1]) else " "
+    return separator.join(texts)
+
+
+def _event_split_texts(event: dict, sentences: List[dict]) -> Dict[float, tuple[str, str]]:
+    """只在完整转写块之间切分，保证任何转写块都不会跨越切点。"""
+    chunks = [sentences[index] for index in event["sent_indices"]]
+    starts = [float(chunk["start"]) for chunk in chunks]
+    ends = [max(start, float(chunk["end"])) for start, chunk in zip(starts, chunks)]
+    texts = [chunk["text"].strip() for chunk in chunks]
+    splits = {}
+    for i in range(1, len(chunks)):
+        left_end = max(ends[:i])
+        right_start = min(starts[i:])
+        if left_end <= right_start:
+            boundary = (left_end + right_start) / 2
+            if event["start"] < boundary < event["end"]:
+                splits[boundary] = (_join_utterances(texts[:i]), _join_utterances(texts[i:]))
+    return splits
 
 
 def build_silence_units(
@@ -236,10 +256,7 @@ def merge_by_same_codes(units: List[DraftUnit], *, max_merge_sec: float = 25.0) 
 
 
 def split_by_emotion_change(units: List[DraftUnit]) -> List[DraftUnit]:
-    """
-    同一行为持续过程中若情绪变化，已在编码阶段按事件边界天然切分。
-    此处对超长单元做二次细分保护：当单元过长且置信度低时，保持原样但标记复核。
-    """
+    """编码阶段已完成切分，这里为不可观测和超长低置信单元标记复核。"""
     for u in units:
         dur = u.end_time - u.start_time
         if dur > acfg.DUAL_MAX_UNIT_SEC * 2 and u.confidence < acfg.DUAL_CONFIDENCE_THRESHOLD:
@@ -265,7 +282,7 @@ def run_dual_coding_pipeline(
     返回最终 DraftUnit 列表。
     """
     from core.aliyun_asr import transcribe_video
-    from core.aliyun_vl import code_segment
+    from core.aliyun_vl import code_event
 
     def emit(unit: DraftUnit) -> None:
         if unit_cb:
@@ -280,7 +297,7 @@ def run_dual_coding_pipeline(
 
     # 1) 语音识别与时间对齐
     if sentences is None:
-        _report(progress_cb, 0.08, "语音识别（qwen3-asr）...")
+        _report(progress_cb, 0.08, f"语音识别（{acfg.ALIYUN_ASR_MODEL}）...")
         sentences = transcribe_video(video_path)
     else:
         _report(progress_cb, 0.08, "使用已提供转写时间轴...")
@@ -312,32 +329,27 @@ def run_dual_coding_pipeline(
         ctx_prev = work_items[i - 1].get("text") if i > 0 else ""
         ctx_next = work_items[i + 1].get("text") if i + 1 < total_n else ""
 
-        if item["kind"] == "silence" and end - start >= 2.0:
-            coded = code_segment(
-                video_path, start, end, text="",
-                context_prev=ctx_prev or "", context_next=ctx_next or "",
-            )
+        is_silence = item["kind"] == "silence"
+        split_texts = None if is_silence else _event_split_texts(item, sentences)
+        segments = code_event(
+            video_path, start, end, text,
+            context_prev=ctx_prev or "", context_next=ctx_next or "",
+            split_texts=split_texts,
+        )
+        for segment_start, segment_end, segment_text, coded in segments:
             unit = DraftUnit(
-                start_time=start, end_time=end, text="", source="silence",
-                **_coded_to_fields(coded),
-            )
-        else:
-            coded = code_segment(
-                video_path, start, end, text,
-                context_prev=ctx_prev or "", context_next=ctx_next or "",
-            )
-            unit = DraftUnit(
-                start_time=start, end_time=end, text=text, source="vl",
+                start_time=segment_start, end_time=segment_end, text=segment_text,
+                source="silence" if is_silence and end - start >= 2.0 else "vl",
                 **_coded_to_fields(coded),
             )
 
-        # 同码就地合并（不打乱已展示列表），否则新增一条
-        if drafts and try_merge_into(drafts[-1], unit):
-            emit(drafts[-1])
-        else:
-            unit.index = len(drafts)
-            drafts.append(unit)
-            emit(unit)
+            # 在细化结果确定后编号，避免重排已经推送给前端的单元。
+            if drafts and try_merge_into(drafts[-1], unit):
+                emit(drafts[-1])
+            else:
+                unit.index = len(drafts)
+                drafts.append(unit)
+                emit(unit)
 
     # 4) 收尾：复核标记（X0 / 超长低置信）
     _report(progress_cb, 0.94, f"同步校验 {len(drafts)} 个编码单元...")

@@ -16,9 +16,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from core import aliyun_config as acfg
+from core.boundary_refinement import propose_boundary
 from core.coding_framework import build_coding_prompt, normalize_codes, parse_vl_json
 
 logger = logging.getLogger(__name__)
@@ -74,7 +75,7 @@ def _grab_frame(video_path: str, t: float, out_path: str) -> bool:
         return (
             result.returncode == 0
             and os.path.isfile(out_path)
-            and os.path.getsize(out_path) > 500
+            and os.path.getsize(out_path) > 0
         )
     except Exception as e:
         logger.warning("frame extract failed at t=%.2f: %s", t, e)
@@ -86,54 +87,40 @@ def _frame_diff_score(path_a: str, path_b: str) -> float:
     try:
         from PIL import Image, ImageChops, ImageStat
 
-        a = Image.open(path_a).convert("L").resize((64, 36))
-        b = Image.open(path_b).convert("L").resize((64, 36))
+        with Image.open(path_a) as image_a, Image.open(path_b) as image_b:
+            a = image_a.convert("L").resize((64, 36))
+            b = image_b.convert("L").resize((64, 36))
         diff = ImageChops.difference(a, b)
         return float(ImageStat.Stat(diff).mean[0])
     except Exception:
         return 0.0
 
 
-def extract_keyframes(
+def _extract_candidates(
     video_path: str,
     start: float,
     end: float,
-    n_frames: Optional[int] = None,
-    out_dir: Optional[str] = None,
-) -> List[str]:
-    """
-    高精度抽帧：先密采候选，再按「首/尾 + 动作峰值 + 均匀补齐」选出 n 帧。
-
-    - n_frames 未指定时按 plan_frame_count(时长) 自适应（默认 8 帧档）
-    - 返回按时间排序的 JPEG 路径
-    """
-    duration = max(0.0, end - start)
+    target_count: int,
+    out_dir: str,
+) -> List[tuple[float, str]]:
+    duration = end - start
     if duration <= 0:
         return []
 
-    if out_dir is None:
-        out_dir = tempfile.mkdtemp(prefix="dual_frames_")
-    os.makedirs(out_dir, exist_ok=True)
-
-    n = int(n_frames) if n_frames else plan_frame_count(duration)
-    n = max(2, min(16, n))
-
-    # 候选帧：约 2 倍目标密度，覆盖动作峰值
-    cand_n = max(n * 2, n + 4)
-    cand_n = min(cand_n, 24)
-    candidates: List[tuple] = []  # (t, path)
-
+    cand_n = min(24, max(target_count * 2, target_count + 4))
+    candidates: List[tuple[float, str]] = []
     for i in range(cand_n):
-        # 避开贴边界：在小区间内均匀取
         t = start + duration * (i + 0.5) / cand_n
         out_path = os.path.join(out_dir, f"c{i:02d}_{int(t * 1000)}.jpg")
         if _grab_frame(video_path, t, out_path):
             candidates.append((t, out_path))
+    return candidates
 
-    if not candidates:
-        return []
+
+def _select_frame_paths(candidates: List[tuple[float, str]], n: int) -> List[str]:
+    """按时间返回首尾、帧差峰值与均匀补齐后的关键帧。"""
     if len(candidates) <= n:
-        return [p for _, p in sorted(candidates, key=lambda x: x[0])]
+        return [path for _, path in candidates]
 
     # 与前一候选帧的差异 → 动作/表情变化峰值
     diffs = [0.0]
@@ -162,8 +149,26 @@ def extract_keyframes(
                 break
             picked_idx.add(idx)
 
-    selected = sorted(picked_idx, key=lambda i: candidates[i][0])[:n]
-    paths = [candidates[i][1] for i in selected]
+    return [candidates[i][1] for i in sorted(picked_idx)[:n]]
+
+
+def extract_keyframes(
+    video_path: str,
+    start: float,
+    end: float,
+    n_frames: Optional[int] = None,
+    out_dir: Optional[str] = None,
+) -> List[str]:
+    """抽取按时间排序的 JPEG 关键帧，返回文件由调用方清理。"""
+    if end <= start:
+        return []
+    if out_dir is None:
+        out_dir = tempfile.mkdtemp(prefix="dual_frames_")
+    os.makedirs(out_dir, exist_ok=True)
+
+    n = max(2, min(16, int(n_frames) if n_frames else plan_frame_count(end - start)))
+    candidates = _extract_candidates(video_path, start, end, n, out_dir)
+    paths = _select_frame_paths(candidates, n)
 
     # 清理未选中的候选文件，减小临时目录
     keep = set(paths)
@@ -213,7 +218,10 @@ def call_qwen_vl(
     if acfg.VL_MODALITIES:
         payload["modalities"] = acfg.VL_MODALITIES
     if acfg.VL_THINKING:
-        payload["thinking"] = {"type": acfg.VL_THINKING}
+        if acfg.VL_PROVIDER == "aliyun" and acfg.VL_MODEL == "deepseek-v4.1-flash":
+            payload["enable_thinking"] = acfg.VL_THINKING == "enabled"
+        else:
+            payload["thinking"] = {"type": acfg.VL_THINKING}
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -284,17 +292,91 @@ def code_segment(
     """对单个编码单元调用配置中的多模态模型，返回规范化双维编码。"""
     # 高精度：默认按时长自适应 4/8/12 帧；n_frames 可强制覆盖
     if n_frames is None:
-        if acfg.DUAL_FRAMES_MODE == "fixed" and acfg.DUAL_FRAMES_PER_UNIT:
-            n_frames = acfg.DUAL_FRAMES_PER_UNIT
-        else:
-            n_frames = plan_frame_count(end - start)
-    frame_paths = extract_keyframes(video_path, start, end, n_frames=n_frames)
-    has_visual = bool(frame_paths)
+        n_frames = _frame_budget(end - start)
+    with tempfile.TemporaryDirectory(prefix="dual_frames_") as out_dir:
+        frame_paths = extract_keyframes(video_path, start, end, n_frames, out_dir)
+        return _code_with_frames(text, context_prev, context_next, frame_paths)
+
+
+def _frame_budget(duration: float) -> int:
+    if acfg.DUAL_FRAMES_MODE == "fixed" and acfg.DUAL_FRAMES_PER_UNIT:
+        return max(2, min(16, acfg.DUAL_FRAMES_PER_UNIT))
+    return plan_frame_count(duration)
+
+
+def _needs_boundary_review(coded: Dict[str, Any]) -> bool:
+    return (
+        coded["needs_review"]
+        or coded["confidence"] < acfg.DUAL_CONFIDENCE_THRESHOLD
+        or coded["emotion_code"] == "X0"
+    )
+
+
+def code_event(
+    video_path: str,
+    start: float,
+    end: float,
+    text: str,
+    *,
+    context_prev: str = "",
+    context_next: str = "",
+    split_texts: Optional[Mapping[float, tuple[str, str]]] = None,
+) -> List[tuple[float, float, str, Dict[str, Any]]]:
+    """在单个事件的图像预算内确认边界，返回父单元或两个子单元。"""
+    budget = _frame_budget(end - start)
+    if not acfg.DUAL_BOUNDARY_REFINEMENT or budget < 8 or split_texts == {}:
+        coded = code_segment(
+            video_path, start, end, text, context_prev=context_prev, context_next=context_next,
+        )
+        return [(start, end, text, coded)]
+
+    side_count = budget // 4
+    with tempfile.TemporaryDirectory(prefix="dual_frames_") as out_dir:
+        candidates = _extract_candidates(video_path, start, end, budget, out_dir)
+        boundary = propose_boundary(
+            candidates, start, end,
+            allowed_boundaries=None if split_texts is None else tuple(split_texts),
+            side_frame_count=side_count,
+        )
+        parent_count = budget if boundary is None else budget - 2 * side_count
+        parent = _code_with_frames(
+            text, context_prev, context_next, _select_frame_paths(candidates, parent_count),
+        )
+        original = [(start, end, text, parent)]
+        if boundary is None or not _needs_boundary_review(parent):
+            return original
+
+        left_text, right_text = ("", "") if split_texts is None else split_texts[boundary]
+        left_frames = [frame for frame in candidates if frame[0] < boundary]
+        right_frames = [frame for frame in candidates if frame[0] >= boundary]
+        left = _code_with_frames(
+            left_text, context_prev, right_text or context_next,
+            _select_frame_paths(left_frames, side_count),
+        )
+        right = _code_with_frames(
+            right_text, left_text or context_prev, context_next,
+            _select_frame_paths(right_frames, side_count),
+        )
+        if _needs_boundary_review(left) or _needs_boundary_review(right):
+            return original
+        if (left["behavior_code"], left["emotion_code"]) == (
+            right["behavior_code"], right["emotion_code"],
+        ):
+            return original
+        return [(start, boundary, left_text, left), (boundary, end, right_text, right)]
+
+
+def _code_with_frames(
+    text: str,
+    context_prev: str,
+    context_next: str,
+    frame_paths: List[str],
+) -> Dict[str, Any]:
     prompt = build_coding_prompt(
         text=text,
         context_prev=context_prev,
         context_next=context_next,
-        has_visual=has_visual,
+        has_visual=bool(frame_paths),
     )
 
     try:
@@ -327,7 +409,7 @@ def code_segment(
         emotion_code=str(parsed.get("emotion_code") or ""),
         behavior_reason=str(parsed.get("behavior_reason") or ""),
         emotion_evidence=str(parsed.get("emotion_evidence") or ""),
-        confidence=parsed.get("confidence") or 0.0,
+        confidence=parsed.get("confidence"),
         needs_review=parsed.get("needs_review"),
         confidence_threshold=acfg.DUAL_CONFIDENCE_THRESHOLD,
     )

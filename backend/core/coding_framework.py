@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any
 
 
@@ -304,10 +305,10 @@ def normalize_codes(
     # 兼容 B4 / B4x 等
     if b in {"B4", "B40"}:
         b = "B41"
-    if b not in BEHAVIOR_BY_CODE:
-        # 尝试去掉空格
-        b2 = b.replace(" ", "")
-        b = b2 if b2 in BEHAVIOR_BY_CODE else "B1"
+    b = b.replace(" ", "")
+    invalid_behavior = b not in BEHAVIOR_BY_CODE
+    if invalid_behavior:
+        b = "B1"
     if e not in EMOTION_BY_CODE:
         e2 = e.replace(" ", "")
         e = e2 if e2 in EMOTION_BY_CODE else "X0"
@@ -316,10 +317,12 @@ def normalize_codes(
         conf = float(confidence)
     except (TypeError, ValueError):
         conf = 0.0
+    if not isfinite(conf):
+        conf = 0.0
     conf = max(0.0, min(1.0, conf))
 
     review = bool(needs_review) if needs_review is not None else conf < confidence_threshold
-    if conf < confidence_threshold:
+    if invalid_behavior or conf < confidence_threshold:
         review = True
 
     binfo = behavior_info(b)

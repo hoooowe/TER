@@ -265,6 +265,39 @@ class ModelClientTests(unittest.TestCase):
         self.assertTrue(image_url.startswith("data:image/jpeg;base64,"))
         self.assertEqual(base64.b64decode(image_url.split(",", 1)[1]), jpeg)
 
+    def test_qianwen_deepseek_uses_boolean_thinking_parameter_with_images(self):
+        for setting, expected in (("enabled", True), ("disabled", False), ("", None)):
+            with self.subTest(setting=setting):
+                config = load_config(
+                    {
+                        "VL_PROVIDER": "aliyun",
+                        "VL_MODEL": "deepseek-v4.1-flash",
+                        "DASHSCOPE_API_KEY": "fixture-qianwen-key",
+                        "VL_THINKING": setting,
+                        "VL_TEMPERATURE": "",
+                        "VL_MODALITIES": "",
+                    }
+                )
+                with patch.object(self.client, "acfg", config), patch.object(
+                    self.client, "image_to_base64_url", return_value="data:image/jpeg;base64,fixture"
+                ), patch.object(self.client.os.path, "isfile", return_value=True), patch.object(
+                    self.client.urllib.request, "urlopen", return_value=model_response()
+                ) as urlopen:
+                    self.client.call_qwen_vl("课堂提示", image_paths=["fixture-image.jpg"])
+
+                request = urlopen.call_args.args[0]
+                self.assertEqual(request.get_header("Authorization"), "Bearer fixture-qianwen-key")
+                payload = json.loads(request.data.decode("utf-8"))
+                self.assertEqual(payload["model"], "deepseek-v4.1-flash")
+                self.assertEqual(payload["messages"][0]["content"][0]["type"], "image_url")
+                self.assertNotIn("thinking", payload)
+                self.assertNotIn("temperature", payload)
+                self.assertNotIn("modalities", payload)
+                if expected is None:
+                    self.assertNotIn("enable_thinking", payload)
+                else:
+                    self.assertIs(payload["enable_thinking"], expected)
+
     def test_explicit_call_parameters_override_config_and_content_parts_are_joined(self):
         content = [{"type": "text", "text": "分段"}, {"type": "text", "text": "回复"}]
         with patch.object(

@@ -96,15 +96,16 @@ DASHSCOPE_API_KEY = (
     or _str("QIANWEN_API_KEY")
 )
 
-# ASR：qwen3-asr-flash（MultiModalConversation）
-ALIYUN_ASR_MODEL = _str("ALIYUN_ASR_MODEL", "qwen3-asr-flash")
+# ASR：离线文件转写，旧版按显式模型配置继续走 MultiModalConversation。
+ALIYUN_ASR_MODEL = _str("ALIYUN_ASR_MODEL", "qwen-audio-3.1-asr-flash-filetrans")
 ALIYUN_ASR_BASE_URL = _str(
     "ALIYUN_ASR_BASE_URL",
     "https://maas.qianwenaiapi.com/api/v1",
 )
-# 已知语种可填 zh / en，提升准确率；默认交给 enable_lid
+# 已知语种可填 zh / en；留空时由模型自动判断。
 ALIYUN_ASR_LANGUAGE = _str("ALIYUN_ASR_LANGUAGE", "")
 ALIYUN_ASR_MAX_CHUNK_SEC = _float("ALIYUN_ASR_MAX_CHUNK_SEC", 20.0)
+ALIYUN_ASR_TASK_TIMEOUT_SEC = _int("ALIYUN_ASR_TASK_TIMEOUT_SEC", 1200)
 
 # 保留旧变量作为兼容兜底；新配置统一使用 VL_*。
 ALIYUN_VL_MODEL = _str("ALIYUN_VL_MODEL", "qwen3.8-omni-flash")
@@ -155,6 +156,9 @@ DUAL_MIN_UNIT_SEC = _float("DUAL_MIN_UNIT_SEC", 0.8)
 DUAL_MERGE_GAP_SEC = _float("DUAL_MERGE_GAP_SEC", 0.45)
 DUAL_CONFIDENCE_THRESHOLD = _float("DUAL_CONFIDENCE_THRESHOLD", 0.70)
 DUAL_SILENCE_GAP_SEC = _float("DUAL_SILENCE_GAP_SEC", 3.0)
+DUAL_BOUNDARY_REFINEMENT = _str("DUAL_BOUNDARY_REFINEMENT", "true").lower() in {
+    "1", "true", "yes", "on",
+}
 
 ALIYUN_TIMEOUT_SEC = _int("ALIYUN_TIMEOUT_SEC", 120)
 

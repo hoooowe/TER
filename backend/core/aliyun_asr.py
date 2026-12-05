@@ -1,22 +1,19 @@
-"""
-通义 qwen3-asr-flash 语音识别（DashScope MultiModalConversation）。
-
-- 端点：https://maas.qianwenaiapi.com/api/v1（dashscope.base_http_api_url）
-- 输出对齐 core.asr.transcribe：[{start, end, text}, ...]
-- 时间戳：静音切分（ffmpeg silencedetect）+ 分段识别，保证事件抽样可用
-"""
+"""通义语音识别，返回以秒计的句段时间轴 [{start, end, text}, ...]。"""
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 import wave
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -303,13 +300,213 @@ def _call_qwen3_asr_sdk(audio_ref: str) -> str:
     return text
 
 
+def _filetrans_code(payload: dict) -> str:
+    code = payload.get("code")
+    return f" ({code})" if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,80}", code) else ""
+
+
+def _open_filetrans_request(request: urllib.request.Request, operation: str, timeout: float):
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            try:
+                detail = json.load(exc)
+            except (ValueError, OSError):
+                detail = {}
+        # 只显示错误码，避免在日志中带出上传凭证或签名 URL。
+        code = _filetrans_code(detail) if isinstance(detail, dict) else ""
+        raise AliyunASRError(f"文件转写{operation}失败 (HTTP {exc.code}){code}") from None
+    except (OSError, ValueError):
+        raise AliyunASRError(f"文件转写{operation}连接失败") from None
+
+
+def _filetrans_json(
+    request: urllib.request.Request, operation: str, timeout: float = 120
+) -> dict:
+    with _open_filetrans_request(request, operation, timeout) as response:
+        try:
+            payload = json.load(response)
+        except (ValueError, OSError):
+            raise AliyunASRError(f"文件转写{operation}未返回有效 JSON") from None
+    if not isinstance(payload, dict):
+        raise AliyunASRError(f"文件转写{operation}响应格式无效")
+    return payload
+
+
+def _upload_filetrans_audio(audio_path: str, base_url: str, auth: dict) -> str:
+    query = urllib.parse.urlencode({"action": "getPolicy", "model": acfg.ALIYUN_ASR_MODEL})
+    policy = _filetrans_json(
+        urllib.request.Request(
+            f"{base_url}/uploads?{query}", headers={**auth, "Content-Type": "application/json"}
+        ),
+        "获取上传凭证",
+    ).get("data") or {}
+    file_name = f"{uuid.uuid4().hex}.mp3"
+    try:
+        upload_host = policy["upload_host"]
+        object_key = f"{policy['upload_dir'].rstrip('/')}/{file_name}"
+        fields = {
+            "OSSAccessKeyId": policy["oss_access_key_id"],
+            "policy": policy["policy"],
+            "Signature": policy["signature"],
+            "key": object_key,
+            "x-oss-object-acl": "private",
+            "x-oss-forbid-overwrite": "true",
+            "success_action_status": "200",
+        }
+    except (KeyError, TypeError, AttributeError):
+        raise AliyunASRError("文件转写服务未返回完整的上传凭证") from None
+    if not isinstance(upload_host, str) or not upload_host.startswith("https://"):
+        raise AliyunASRError("文件转写服务未返回有效的 HTTPS 上传地址")
+
+    audio_size = os.path.getsize(audio_path)
+    size_limit = policy.get("max_file_size_mb")
+    if isinstance(size_limit, (int, float)) and 0 < size_limit < audio_size / 1024**2:
+        raise AliyunASRError(f"提取的音频超出临时上传限制（{size_limit:g} MB）")
+
+    boundary = uuid.uuid4().hex
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+        for name, value in fields.items()
+    ]
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{file_name}"\r\n'
+        "Content-Type: audio/mpeg\r\n\r\n"
+    )
+    prefix = "".join(parts).encode("utf-8")
+    suffix = f"\r\n--{boundary}--\r\n".encode("ascii")
+    with open(audio_path, "rb") as audio_file:
+        def body():
+            yield prefix
+            yield from iter(lambda: audio_file.read(1024 * 1024), b"")
+            yield suffix
+
+        request = urllib.request.Request(
+            upload_host, data=body(), method="POST",
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(prefix) + audio_size + len(suffix)),
+            },
+        )
+        with _open_filetrans_request(request, "上传音频", 120):
+            pass
+    return f"oss://{object_key}"
+
+
+def _filetrans_sentences(result: dict) -> List[Dict]:
+    sentences = []
+    for transcript in result.get("transcripts") or []:
+        if not isinstance(transcript, dict):
+            continue
+        for sentence in transcript.get("sentences") or []:
+            if not isinstance(sentence, dict):
+                continue
+            text = sentence.get("text")
+            try:
+                start = float(sentence["begin_time"]) / 1000
+                end = float(sentence["end_time"]) / 1000
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (
+                isinstance(text, str) and text.strip()
+                and math.isfinite(start) and math.isfinite(end) and 0 <= start < end
+            ):
+                sentences.append({"start": start, "end": end, "text": text.strip()})
+    return sorted(sentences, key=lambda sentence: sentence["start"])
+
+
+def _transcribe_filetrans(media_path: str, api_key: str) -> List[Dict]:
+    base_url = acfg.ALIYUN_ASR_BASE_URL.rstrip("/")
+    auth = {"Authorization": f"Bearer {api_key}"}
+    if acfg.ALIYUN_ASR_TASK_TIMEOUT_SEC <= 0:
+        raise AliyunASRError("ALIYUN_ASR_TASK_TIMEOUT_SEC 必须大于 0")
+
+    # 压缩单声道音频，避免把原视频或整段 PCM 上传到服务端。
+    with tempfile.TemporaryDirectory(prefix="asr_filetrans_") as directory:
+        audio_path = os.path.join(directory, "audio.mp3")
+        try:
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-v", "error", "-abort_on", "empty_output",
+                 "-y", "-i", media_path, "-vn",
+                 "-ac", "1", "-ar", "16000", "-codec:a", "libmp3lame", "-b:a", "32k", audio_path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=300,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise AliyunASRError("文件转写抽取音频失败") from None
+        audio_url = _upload_filetrans_audio(audio_path, base_url, auth)
+
+    parameters: Dict[str, Any] = {"channel_id": [0]}
+    if acfg.ALIYUN_ASR_LANGUAGE:
+        parameters["language_hints"] = [acfg.ALIYUN_ASR_LANGUAGE]
+    request = urllib.request.Request(
+        f"{base_url}/services/audio/asr/transcription",
+        data=json.dumps({
+            "model": acfg.ALIYUN_ASR_MODEL,
+            "input": {"file_urls": [audio_url]},
+            "parameters": parameters,
+        }).encode("utf-8"),
+        headers={
+            **auth,
+            "Content-Type": "application/json",
+            "X-DashScope-Async": "enable",
+            "X-DashScope-OssResourceResolve": "enable",
+        },
+        method="POST",
+    )
+    submitted = _filetrans_json(request, "提交任务")
+    output = submitted.get("output") or {}
+    task_id = output.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        raise AliyunASRError(f"文件转写服务未返回任务 ID{_filetrans_code(submitted)}")
+
+    task_url = f"{base_url}/tasks/{urllib.parse.quote(task_id, safe='')}"
+    deadline = time.monotonic() + acfg.ALIYUN_ASR_TASK_TIMEOUT_SEC
+    while (remaining := deadline - time.monotonic()) > 0:
+        response = _filetrans_json(
+            urllib.request.Request(task_url, headers=auth), "查询任务", min(30, remaining)
+        )
+        output = response.get("output") or {}
+        status = output.get("task_status")
+        if status == "SUCCEEDED":
+            break
+        if status not in {"PENDING", "RUNNING"}:
+            code = _filetrans_code(output) or _filetrans_code(response)
+            raise AliyunASRError(f"文件转写任务失败或已取消{code}")
+        time.sleep(min(3, max(0, deadline - time.monotonic())))
+    else:
+        raise AliyunASRError("文件转写任务等待超时")
+
+    # 本应用每个任务只传入一个文件，需同时检查该子任务的状态。
+    results = output.get("results") or []
+    result = results[0] if results else {}
+    result_url = result.get("transcription_url")
+    if (
+        result.get("subtask_status") != "SUCCEEDED"
+        or not isinstance(result_url, str)
+        or not result_url.startswith("https://")
+    ):
+        raise AliyunASRError(f"文件转写未生成有效的识别结果{_filetrans_code(result)}")
+    artifact = _filetrans_json(urllib.request.Request(result_url), "下载结果")
+    sentences = _filetrans_sentences(artifact)
+    if not sentences:
+        raise AliyunASRError("ASR 未识别到有效语音")
+    return sentences
+
+
+def _uses_filetrans() -> bool:
+    model = acfg.ALIYUN_ASR_MODEL
+    return model.startswith("qwen-audio-") and model.endswith("-asr-flash-filetrans")
+
+
 def transcribe_chunk(audio_path: str) -> str:
-    """
-    识别单段本地音频文本。
-    仅走 dashscope SDK（本地路径）；不再用 data: URL 兜底（服务端会报 url error）。
-    """
+    """识别单段本地音频，返回合并后的文本。"""
     if not os.path.isfile(audio_path) or os.path.getsize(audio_path) < 200:
         return ""
+
+    if _uses_filetrans():
+        return " ".join(sentence["text"] for sentence in _transcribe_filetrans(audio_path, _require_key()))
 
     # 本地绝对路径，SDK 可直接读取
     audio_ref = os.path.abspath(audio_path)
@@ -335,13 +532,16 @@ def transcribe_chunk(audio_path: str) -> str:
 
 def transcribe(audio_path: str, language: str = "zh") -> List[Dict]:
     """
-    转写音频并按静音切分输出句段时间轴。
+    转写媒体并输出句段时间轴。
     Returns: [{"start": float_sec, "end": float_sec, "text": str}, ...]
     """
     if not os.path.isfile(audio_path):
         raise AliyunASRError(f"音频文件不存在: {audio_path}")
 
-    _require_key()
+    api_key = _require_key()
+    if _uses_filetrans():
+        return _transcribe_filetrans(audio_path, api_key)
+
     wav_path, cleanup = _ensure_wav_16k_mono(audio_path)
     tmp_dir = tempfile.mkdtemp(prefix="asr_chunks_")
     try:
@@ -404,6 +604,9 @@ def transcribe(audio_path: str, language: str = "zh") -> List[Dict]:
 
 def transcribe_video(video_path: str) -> List[Dict]:
     """从视频抽取音频后转写。"""
+    if _uses_filetrans():
+        return transcribe(video_path)
+
     from core.ffmpeg_utils import extract_audio
 
     wav = extract_audio(video_path)
